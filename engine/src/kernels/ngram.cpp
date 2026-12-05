@@ -290,7 +290,6 @@ struct PleTable::Impl {
     strata::ngram::PleReader::Ticket ticket;
     bool pending = false;
     bool locked = false;
-    bool faulted = false;   // true when --ple-io ram already touched/locked every page in RAM (skip per-row madvise!)
     // the table is shared by the prompt path and the decode windows; they can use it at once (one on a worker thread)
     std::recursive_mutex mu;
     uint32_t rows[PLE_N_HEADS] = {};
@@ -541,7 +540,6 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
                                      "but may be reclaimed\n", std::strerror(why));
         }
 #endif
-        impl_->faulted = true;
     }
     impl_->mode = io.mode;
     return true;
@@ -586,7 +584,6 @@ void PleTable::close() {
     impl_->reader.close();
     impl_->pending = false;
     impl_->locked = false;   // the unmap below releases the lock
-    impl_->faulted = false;
     impl_->mode = PleIo::Mmap;
     delete impl_->file;
     impl_->file = nullptr;
@@ -768,7 +765,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     const unsigned max_thr = std::thread::hardware_concurrency();
     const unsigned n_thr = (impl_->data != nullptr && n >= 2048 && max_thr > 1) ? std::min(8u, max_thr) : 1u;
     if (n_thr > 1u) {
-        const bool in_ram = impl_->locked || impl_->faulted;
+        const bool in_ram = impl_->locked;
         const uint8_t* data = impl_->data;
         const uint64_t n_rows = impl_->n_rows;
         const size_t rb = impl_->rb;
