@@ -3,6 +3,7 @@ import json
 import io
 import os
 import subprocess
+import tempfile
 import time
 import unittest
 import urllib.error
@@ -11,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 from serve.frontend import ChatTemplate
-from serve.server import ByteTokenizer, EngineDied, EngineStuck, MockEngine, Service, StrataEngine, serve
+from serve.server import ByteTokenizer, EngineDied, EngineStuck, MockEngine, Service, SessionRefused, StrataEngine, serve
 
 
 class ResidentEngine(StrataEngine):
@@ -200,6 +201,87 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(self.request("/v1/unload", {})[0], 409)
         self.assertEqual(self.engine.closes, 0)
         self.assertEqual(self.request("/v1/load", {}, {"Content-Type": "text/plain"})[0], 415)
+
+    def test_unload_save_and_restore_session(self):
+        events = []
+
+        def session_file(action, path):
+            events.append((action, path))
+            if action == "save":
+                Path(path).write_bytes(b"kv-snapshot")
+                return {"tokens": 1024, "bytes": 11, "ms": 12.0}
+            return {"tokens": 1024, "bytes": 11, "ms": 8.0}
+
+        def tracked_unload():
+            events.append(("unload", None))
+            self.engine.close()
+            self.engine.unloaded = True
+
+        self.engine.session_file = session_file
+        self.engine.unload = tracked_unload
+        session_path = str(Path(tempfile.mkdtemp(prefix="strata-uss-test-")) / "idle-session" / "last.bin")
+        self.svc.unload_save_session = session_path
+
+        chat = {"messages": [{"role": "user", "content": "Hello"}], "max_tokens": 32, "reasoning_effort": "none"}
+        self.assertEqual(self.request("/v1/chat/completions", chat)[0], 200)
+        code, unloaded = self.request("/v1/unload", {})
+        self.assertEqual(code, 200)
+        self.assertFalse(unloaded["loaded"])
+        self.assertEqual(self.svc.restore_after_load, session_path)
+        self.assertEqual(events[:2], [("save", session_path), ("unload", None)])
+        self.assertTrue(Path(session_path).exists())
+
+        code2, answer2 = self.request("/v1/chat/completions", chat)
+        self.assertEqual(code2, 200)
+        self.assertEqual(answer2["choices"][0]["message"]["content"], "Hello.")
+        self.assertIsNone(self.svc.restore_after_load)
+        self.assertEqual(events[2:], [("restore", session_path)])
+        self.assertTrue(Path(session_path).exists())
+
+    def test_unload_save_session_refused_still_unloads_without_stale_restore(self):
+        session_path = str(Path(tempfile.mkdtemp(prefix="strata-uss-refused-")) / "last.bin")
+        self.svc.unload_save_session = session_path
+        self.svc.restore_after_load = session_path
+
+        def session_file(action, path):
+            if action == "save":
+                raise SessionRefused("invalid", "no complete session to save", False)
+            raise AssertionError("stale restore must not be called")
+
+        self.engine.session_file = session_file
+        self.engine.restart()
+
+        code, body = self.request("/v1/unload", {})
+        self.assertEqual(code, 200)
+        self.assertFalse(body["loaded"])
+        self.assertIsNone(self.svc.restore_after_load)
+
+        chat = {"messages": [{"role": "user", "content": "Hello"}], "max_tokens": 32, "reasoning_effort": "none"}
+        self.assertEqual(self.request("/v1/chat/completions", chat)[0], 200)
+
+    def test_unload_restore_failure_is_fail_open(self):
+        session_path = str(Path(tempfile.mkdtemp(prefix="strata-uss-failopen-")) / "last.bin")
+        self.svc.unload_save_session = session_path
+        restored = []
+
+        def session_file(action, path):
+            if action == "save":
+                Path(path).write_bytes(b"kv-old")
+                return {"tokens": 512, "bytes": 6, "ms": 5.0}
+            restored.append((action, path))
+            raise SessionRefused("invalid", "fingerprint mismatch", False)
+
+        self.engine.session_file = session_file
+        chat = {"messages": [{"role": "user", "content": "Hello"}], "max_tokens": 32, "reasoning_effort": "none"}
+        self.assertEqual(self.request("/v1/chat/completions", chat)[0], 200)
+        self.assertEqual(self.request("/v1/unload", {})[0], 200)
+        self.assertEqual(self.svc.restore_after_load, session_path)
+
+        code, answer = self.request("/v1/chat/completions", chat)
+        self.assertEqual(code, 200)
+        self.assertEqual(answer["choices"][0]["message"]["content"], "Hello.")
+        self.assertEqual(restored, [("restore", session_path)])
+        self.assertIsNone(self.svc.restore_after_load)
 
 
 if __name__ == "__main__":

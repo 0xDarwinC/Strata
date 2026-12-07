@@ -4693,6 +4693,7 @@ class Service:
         self.tool_markup_retry = os.environ.get("STRATA_TOOL_MARKUP_RETRY", "1").strip().lower() not in ("0", "off", "false", "no")
         self.images = None                                # serve/images.py's ImageGen when the config has "images"
         self.restore_after_load = None                    # a session file an image job saved before it unloaded
+        self.unload_save_session = None                   # opt-in path saved on unload and restored on next load
         self.stop_ids = end_token_ids(tokenizer)
         self.hy4 = getattr(engine, "hy4_engine", False) is True      # the Hy4-Flash engine: its end tokens, its tagged texts that stay text in a message
         self.inkling = getattr(engine, "inkling_engine", False) is True   # the Inkling-2-Mini engine: its end tokens & channel tags
@@ -5426,8 +5427,8 @@ class Service:
                 raise EngineDied(f"the engine could not be started: {e}") from e
             raise
         print("[strata] the engine is running again", flush=True)
-        if self.restore_after_load:                      # an image job unloaded it: its conversation comes back
-            images_api.restore_session(self)
+        if self.restore_after_load:                      # an image job or unload_save_session saved it before unload
+            self._restore_saved_session()
         if self.vram_reserve is not None and hasattr(self.engine, "vram"):   # #533: the reserve asked for last
             try:
                 self.engine.vram(self.vram_reserve)
@@ -5557,6 +5558,29 @@ class Service:
             if callable(clear):
                 clear()
 
+    def _restore_saved_session(self) -> None:
+        """Restore the active KV session saved before unload (either unload_save_session or an image job)."""
+        path = getattr(self, "restore_after_load", None)
+        if not path:
+            return
+        if self.unload_save_session and path == self.unload_save_session:
+            self.restore_after_load = None
+            try:
+                r = self.engine.session_file("restore", path)
+                print(
+                    f"[strata] restored saved KV session ({r.get('tokens')} tokens "
+                    f"in {r.get('ms', 0):.0f} ms) after reload",
+                    flush=True,
+                )
+            except Exception as e:
+                print(
+                    f"[strata] could not restore saved KV session ({e}); "
+                    "the next request will prefill normally",
+                    flush=True,
+                )
+        else:
+            images_api.restore_session(self)
+
     def unload(self, idle_for: float | None = None) -> str:
         """Stop the engine between requests: "unloaded", "not loaded", "busy" (a request is running or waiting, or
         with idle_for: one ran more recently than that) or "unsupported"."""
@@ -5574,6 +5598,23 @@ class Service:
                     return "busy"
             if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
                 return "busy"
+            if (
+                self.unload_save_session
+                and hasattr(self.engine, "session_file")
+                and not getattr(self.engine, "batch", 0)
+            ):
+                Path(self.unload_save_session).parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    r = self.engine.session_file("save", self.unload_save_session)
+                    self.restore_after_load = self.unload_save_session
+                    print(
+                        f"[strata] saved active KV session ({r.get('tokens')} tokens, "
+                        f"{r.get('bytes', 0) / 1048576:.1f} MiB in {r.get('ms', 0):.0f} ms) before unload",
+                        flush=True,
+                    )
+                except Exception as e:
+                    self.restore_after_load = None
+                    print(f"[strata] skipping KV session save before unload ({e})", flush=True)
             self.engine.unload()
             if self.vision is not None and hasattr(self.vision, "unload"):
                 self.vision.unload()
@@ -9929,6 +9970,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     ap.add_argument("--slot-save-path", default=None, metavar="DIR",
                     help="enable POST /slots/0?action=save|restore {\"filename\": NAME} (llama-server's API): the "
                          "conversation the engine holds, to or from DIR/NAME (also \"slot_save_path\" in the config)")
+    ap.add_argument("--unload-save-session", default=None, metavar="PATH",
+                    help="save the active KV session to this file on unload and restore it on reload "
+                         "(also \"unload_save_session\" in the config)")
     ap.add_argument("--replicas", type=int, default=None, metavar="N",
                     help="data-parallel replicas (opt-in): cut the \"gpu\" list into N equal groups and run one engine on "
                          "each, requests spread over them (also \"replicas\" in the config: a number, or "
@@ -10358,6 +10402,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
               + ("" if svc.api_key or "*" not in svc.cors_origins else
                  " - WARNING: any web page may use the model (no API key)"), flush=True)
     svc.idle_unload_s = a.idle_unload if a.idle_unload is not None else float(cfg.get("idle_unload_s") or 0)
+    raw_uss = a.unload_save_session or cfg.get("unload_save_session")
+    if isinstance(raw_uss, str) and raw_uss.strip():
+        uss_p = Path(raw_uss.strip())
+        if not uss_p.is_absolute() and cfg.get("cwd"):
+            uss_p = Path(cfg["cwd"]) / uss_p
+        svc.unload_save_session = str(uss_p)
+        print(f"[strata] unload KV save/restore on: {svc.unload_save_session}", flush=True)
     svc.min_free_vram_mib = a.min_free_vram_mib if a.min_free_vram_mib is not None else \
         int(cfg.get("min_free_vram_mib") or 0)
     svc.before_load = a.before_load or cfg.get("before_load") or None
