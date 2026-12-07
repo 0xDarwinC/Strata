@@ -516,12 +516,9 @@ def mtp_ready(build, backend=None) -> bool:
 
 def vision_ready(build, backend=None) -> bool:
     """Does the engine read pictures for this build?  The GGUF build: yes (strata-vision with the mmproj); a .strata tier on a Mac: yes (Vision.strata converted to the mmproj, the Metal tower);
-    a .strata tier on the standalone host: only with an engine that has it (strata_vision_ready: the table or the installed engine >= ENGINE_FEATURE_MIN["vision"]).  An unknown model (a custom file):
-    the qwen4exp engine like the GGUF build's (program_for), so yes; serve/qwen4_kind still strips the flag when the engine's own --info --kv line answers images=0."""
+    a .strata tier on the standalone host: only with an engine that has it (strata_vision_ready: the table or the installed engine >= ENGINE_FEATURE_MIN["vision"])."""
     if uses_metal_converter(build, backend):
         return bool(STRATA_METAL_READY["vision"])
-    if build is None:
-        return True
     return True if build in GGUF_BUILDS else strata_vision_ready() if build in BUILDS else False
 
 
