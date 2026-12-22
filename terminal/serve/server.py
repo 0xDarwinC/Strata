@@ -11361,7 +11361,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         return 2
     raw_key = a.api_key or cfg.get("api_key", "")
     no_key_chosen = bool(getattr(a, "no_api_key", False)) or explicit_no_key(raw_key)
-    if explicit_no_key(raw_key):
+    if no_key_chosen:
+        # The explicit no-key choice wins over an inherited $STRATA_API_KEY (--api-key's default): a launcher that
+        # says --no-api-key (or "api_key": "none") must not demand the coding server's key from its environment.
         raw_key = ""
     try:
         preflight_api_key = api_key_of(raw_key)
