@@ -8019,6 +8019,33 @@ class Service:
                                 prompt = prompt + seg + extra
                                 finish = "length"
                                 continue
+                        if (self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
+                                and not answered and not wrap and not opens and self.muse
+                                and thinking_n > 0                   # the reply WAS its reasoning: no answer channel came
+                                and (stops is None or stops.hit is None) and not cancel.is_set()
+                                and not parser.has_tool_markup_to_finalize):
+                            # #1053 for Muse: the model wrote its reasoning (to=self) and ended the turn at its eot
+                            # with no answer channel: the client would get an empty reply.  The end state swallows
+                            # what follows it, so put the channel lead back and reopen the answer the way the
+                            # budget's wrap-up does, once.
+                            close_retried = True
+                            extra = self.tok.encode(self.wrap_up_text(parser), parse_special=True)
+                            if max_new - n - len(extra) >= 1:
+                                print("[strata] the reply ended inside its reasoning with no answer: reopening the "
+                                      "answer once and continuing (reasoning_close_retry)", flush=True)
+                                parser._dialect.reopen_answer()
+                                for t in extra:
+                                    n += 1
+                                    raw_ids.append(t)
+                                    thinking_n += (parser.state in ("reasoning", "rcall")
+                                                   or getattr(parser, "reasoning_now", False))
+                                    evs = cut(parser.feed(detok.push(t)))
+                                    self._note(n, evs, st, rate)
+                                    for ev in evs:
+                                        yield "event", ev
+                                prompt = prompt + seg + extra
+                                finish = "length"
+                                continue
                         if (held and not (wrap or opens) and not cancel.is_set() and finish != "stop" and not repeated
                                 and not looped and n < max_new and segments and segments[-1].get("finish") == "hold"
                                 and len(segments) > segments_before):

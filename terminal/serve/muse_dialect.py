@@ -367,6 +367,13 @@ class MuseDialect:
     def in_reasoning(self) -> bool:
         return self.state == "reasoning"
 
+    def reopen_answer(self) -> None:
+        """#1053 (Muse): the reply ended at its eot with the answer channel never opened.  The end state swallows
+        everything after it, so put the channel lead back and drop the held tail: the wrap-up's ` to=user<|message|>`
+        can then open the answer channel again (the server's reasoning_close_retry feeds it token by token)."""
+        self.state = "lead"
+        self.buf = ""
+
     def feed_events(self, text: str = "", final: bool = False, reason=None) -> list[tuple[str, str]]:
         """Stream events: ('reasoning'|'content'|'literal'|'boundary', text).
         'literal' blocks bypass frontend tool-call recovery; 'boundary' signals EOM/EOT."""

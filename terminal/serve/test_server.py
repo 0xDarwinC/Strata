@@ -21,7 +21,8 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve.frontend import ChatTemplate, literal_tags, mark_think_literals, unmark_think_literals  # noqa: E402
+from serve import muse_dialect  # noqa: E402
+from serve.frontend import ChatTemplate, literal_tags, mark_think_literals, unmark_think_literals, use_family  # noqa: E402
 from serve.server import (ANSWER_RESERVE_MIN, CTX_SLACK, ByteTokenizer, EngineDied, EngineNonFinite, GpuBusy, MockEngine,  # noqa: E402
                           PP_DONE_TAIL, Service,
                           StrataEngine, Vision, api_key_of, engine_args, key_matches, layer_split_value, prompt_progress,
@@ -5529,6 +5530,88 @@ class ReasoningCloseRetry(unittest.TestCase):
         self.assertEqual(c["message"]["content"], "The answer is 4.")
         expected_reasoning = len(self.tok.encode(self.engine.THOUGHT)) + len(self.tok.encode("\n</think>"))
         self.assertEqual(resp["usage"]["completion_tokens_details"]["reasoning_tokens"], expected_reasoning)
+
+
+class MuseByteTokenizer(ByteTokenizer):
+    """ByteTokenizer with Muse's channel specials, so <|eot|> ends a turn as ONE token (as in the pack)."""
+    SPECIALS = ByteTokenizer.SPECIALS + ["<|eot|>", "<|eom|>", "<|message|>", "<|start|>"]
+
+
+MUSE_CHAT_TEMPLATE = """{%- for m in messages %}
+<|start|>{{ m.role }}<|message|>{{ m.content }}
+{%- endfor %}
+{%- if add_generation_prompt %}<|start|>assistant{% endif %}
+<atem:function_calls>
+"""
+
+
+class MuseEndsInReasoningEngine(ThinkingEngine):
+    """#1053 (Muse): the reply opens its to=self channel, drafts the answer inside it, and ends the turn at its
+    eot with no to=user channel.  A prompt that ends with the wrap-up (the close-retry) gets the answer."""
+    muse_engine = True
+    THOUGHT = " to=self<|message|>Let me think: two plus two is four."
+    ANSWER = "Two plus two is four."
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        self.prompts.append(list(ids))
+        done = self.tok.decode(ids).endswith(muse_dialect.WRAP_UP)
+        text = self.ANSWER if done else self.THOUGHT
+        for t in (self.tok.encode(text, parse_special=True)
+                  + self.tok.encode(muse_dialect.EOT, parse_special=True))[:max_new]:
+            if cancel.is_set():
+                return
+            yield t
+
+
+class MuseReasoningCloseRetry(unittest.TestCase):
+    """#1053 for Muse (opt-in): a reply that ends at its eot with its reasoning the last channel and no answer
+    is continued once with the answer channel reopened (the budget wrap-up's spelling)."""
+
+    def setUp(self):
+        self.tok = MuseByteTokenizer()
+        self.engine = MuseEndsInReasoningEngine(self.tok)
+        self.tmp = tempfile.TemporaryDirectory()
+        path = Path(self.tmp.name) / "chat_template.jinja"
+        path.write_text(MUSE_CHAT_TEMPLATE, encoding="utf-8")
+        self.svc = Service(self.engine, self.tok, ChatTemplate(path))
+        self.svc.set_family("muse")
+        self.httpd = serve(self.svc, port=0)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.tmp.cleanup()
+        use_family(None)          # set_family("muse") wrote the frontend's module state (EFFORT, _OFF_KWARGS); the classes that run after it expect the Qwen defaults back
+
+    def chat(self):
+        body = {"model": "m", "messages": [{"role": "user", "content": "2+2?"}], "max_tokens": 300}
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read().decode())["choices"][0]
+
+    def test_off_by_default_the_reply_stays_empty(self):
+        c = self.chat()
+        self.assertEqual(len(self.engine.prompts), 1)
+        self.assertFalse(c["message"].get("content"))
+
+    def test_on_it_reopens_the_answer_once_and_answers(self):
+        self.svc.reasoning_close_retry = True
+        c = self.chat()
+        self.assertEqual(len(self.engine.prompts), 2)
+        self.assertTrue(self.tok.decode(self.engine.prompts[1]).endswith(muse_dialect.WRAP_UP))
+        self.assertEqual(c["message"]["content"], MuseEndsInReasoningEngine.ANSWER)
+        self.assertIn("two plus two is four", c["message"]["reasoning_content"])
+        self.assertEqual(c["finish_reason"], "stop")
+
+    def test_a_reply_that_answered_is_not_touched(self):
+        self.svc.reasoning_close_retry = True
+        self.engine.THOUGHT = " to=self<|message|>thinking<|eom|> to=user<|message|>Fine."
+        c = self.chat()
+        self.assertEqual(len(self.engine.prompts), 1)
+        self.assertEqual(c["message"]["content"], "Fine.")
+        self.assertIn("thinking", c["message"]["reasoning_content"])
 
 
 class ThinkingBudget(unittest.TestCase):
