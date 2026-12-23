@@ -231,6 +231,68 @@ class ThinkEndQuotes(unittest.TestCase):
         self.assertEqual(reasoning, 'Quote: "' + END + '" and draft `foo')
         self.assertEqual(content, "```python\nprint(1)\n```")
 
+    def test_qwen4_non_special_unquoted_think_end_stays_in_reasoning(self):
+        """Ordinary BPE tokens spelling </think> (is_special=False) never close reasoning even when unquoted
+        (e.g. \\n</think>, (held </think>), comments, split BPE pieces, or after a drafted tool call);
+        only special token 248069 (is_special=True) or server-injected _force_think_end closes reasoning."""
+        # 1. Unquoted / escape-preceded / space-preceded + split BPE pieces
+        p = OutputParser(thinking=True)
+        ev = []
+        samples = [
+            'self.tok.encode("\\n',
+            END,
+            '")\n',
+            "not after a (held ",
+            END,
+            ") or \"held ",
+            END,
+            "\"\n# #537: not after a held ",
+            "</",
+            "think",
+            ">, the end\n",
+        ]
+        for tok in samples:
+            ev += p.feed_token(tok, is_special=False)
+            self.assertEqual(p.state, "reasoning", f"prematurely exited reasoning after {tok!r}")
+        ev += p.feed_token(END, is_special=True)
+        self.assertEqual(p.state, "content")
+        ev += p.feed_token("Final answer.", is_special=False)
+        ev += p.finish()
+        self.assertEqual("".join(e.text for e in ev if e.kind == "reasoning"), "".join(samples))
+        self.assertEqual("".join(e.text for e in ev if e.kind == "content"), "Final answer.")
+
+        # 2. With tools declared, a drafted <tool_call> followed by non-special </think> stays in reasoning
+        tools = [{"name": "shell", "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}}]
+        pt = OutputParser(thinking=True, tools=tools)
+        evt = []
+        draft_call = '<tool_call>\n<function=shell>\n<parameter=cmd>echo hi</parameter>\n</function>\n</tool_call>\n'
+        evt += pt.feed_token(draft_call, is_special=False)
+        evt += pt.feed_token(END, is_special=False)
+        evt += pt.feed_token(" still thinking", is_special=False)
+        self.assertEqual(pt.state, "reasoning")
+        self.assertFalse(any(e.kind == "tool_call" for e in evt))
+        evt += pt.feed_token(END, is_special=True)
+        self.assertEqual(pt.state, "content")
+        evt += pt.feed_token("Done.", is_special=False)
+        evt += pt.finish()
+        self.assertFalse(any(e.kind == "tool_call" for e in evt))
+        self.assertEqual("".join(e.text for e in evt if e.kind == "content"), "Done.")
+
+        # 3. Server-injected _force_think_end still closes reasoning cleanly
+        pf = OutputParser(thinking=True)
+        evf = pf.feed_token("Thinking...", is_special=False)
+        self.assertEqual(pf.state, "reasoning")
+        pf._force_think_end = True
+        try:
+            evf += pf.feed(END)
+        finally:
+            pf._force_think_end = False
+        self.assertEqual(pf.state, "content")
+        evf += pf.feed_token("Wrapped answer.", is_special=False)
+        evf += pf.finish()
+        self.assertEqual("".join(e.text for e in evf if e.kind == "reasoning"), "Thinking...")
+        self.assertEqual("".join(e.text for e in evf if e.kind == "content"), "Wrapped answer.")
+
 
 if __name__ == "__main__":
     unittest.main()

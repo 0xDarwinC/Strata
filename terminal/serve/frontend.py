@@ -2695,6 +2695,7 @@ class OutputParser:
         self._final = False          # #4701: the turn has ended: a call held for what might follow it is decided now
         self._force_think_end = False   # server-injected </think> (reasoning_close_retry / wrap-up): never a quoted tag
         self._special_think_tail: int | None = None   # distance from end of self.buf for a dedicated special </think> token (Qwen4 248069)
+        self._non_special_token = False   # True only while inside feed_token(..., is_special=False): literal BPE </think> stays in reasoning
         self._held = ""              # #5276/#5409: the end of a misspelt opener or a prefixed name still arriving (see _prefixed)
         self._call_open = CALL_START # the opener text consumed when entering call/json/invoke (restored if cut off or invalid)
         self._reset_scan()
@@ -3506,8 +3507,16 @@ class OutputParser:
 
     def feed_token(self, piece: str, *, is_special: bool = False) -> list[Event]:
         """Feed one decoded token; when `is_special=True` on a dedicated `</think>` token (e.g. Qwen4 248069),
-        close reasoning directly without running the text-quoting heuristic on that token."""
-        if not is_special or THINK_END not in piece:
+        close reasoning directly without running the text-quoting heuristic on that token. Ordinary non-special
+        tokens (`is_special=False`) spelling `</think>` are literal reasoning text and never close reasoning."""
+        if not is_special:
+            prev_ns = self._non_special_token
+            self._non_special_token = True
+            try:
+                return self.feed(piece)
+            finally:
+                self._non_special_token = prev_ns
+        if THINK_END not in piece:
             return self.feed(piece)
         prev = self._special_think_tail
         self._special_think_tail = len(piece) - piece.index(THINK_END)
@@ -3524,7 +3533,7 @@ class OutputParser:
                 # as a call) until it ends: a declared name is then a tool call, anything else stays reasoning text.
                 lead = 0 if self.rkind in ("bare", "invoke") else len(FUNCTION_CALLS_START) if self.rkind == "fc" else len(CALL_START)
                 body = self.buf[lead:]
-                think = body.find(THINK_END)
+                think = -1 if (self._non_special_token and not self._force_think_end) else body.find(THINK_END)
                 # Claude's `<invoke name="T">...</invoke>` dialect inside the reasoning (bare, `<function_calls>` or `<tool_call>`)
                 s = body.lstrip()
                 m_open = _INVOKE_OPEN.match(s) if self.recover else None
@@ -3647,9 +3656,9 @@ class OutputParser:
                             return out
                         self.state, self.rkind = "rcall", dialect[1]
                         self.rfc = dialect[1] == "fc"
-                    elif self.buf.startswith(THINK_END):
+                    elif not (self._non_special_token and not self._force_think_end) and self.buf.startswith(THINK_END):
                         out += self._release(True)
-                    elif CALL_START.startswith(self.buf) or THINK_END.startswith(self.buf) \
+                    elif CALL_START.startswith(self.buf) or (not (self._non_special_token and not self._force_think_end) and THINK_END.startswith(self.buf)) \
                             or (self.recover and self.schemas and (
                                 (bare is None and FUNC_START.startswith(self.buf))
                                 or (dialect is None and (FUNCTION_CALLS_START.startswith(self.buf) or "<invoke ".startswith(self.buf))))):
@@ -3697,14 +3706,24 @@ class OutputParser:
                         self.buf = self.buf[tool + len(CALL_START):]
                     continue
                 if i < 0:
-                    tags = (THINK_END, CALL_START, FUNC_START, FUNCTION_CALLS_START, "<invoke ") if self.recover else (THINK_END, CALL_START)
-                    keep = self._hold(self.buf, tags if self.schemas else (THINK_END,))
+                    ignore_te = self._non_special_token and not self._force_think_end
+                    if self.schemas:
+                        base_tags = (CALL_START, FUNC_START, FUNCTION_CALLS_START, "<invoke ") if self.recover else (CALL_START,)
+                        tags = base_tags if ignore_te else (THINK_END, *base_tags)
+                        keep = self._hold(self.buf, tags)
+                    else:
+                        keep = 0 if ignore_te else self._hold(self.buf, (THINK_END,))
                     if len(self.buf) > keep:
                         out.append(Event("reasoning", self._track(self.buf[:len(self.buf) - keep])))
                         self.buf = self.buf[len(self.buf) - keep:]
                     return out
                 is_special_end = self._special_think_tail is not None and (len(self.buf) - i) == self._special_think_tail
-                quoted = False if (self._force_think_end or is_special_end) else self._quoted_think_end(i)
+                if self._force_think_end or is_special_end:
+                    quoted = False
+                elif self._non_special_token:
+                    quoted = True
+                else:
+                    quoted = self._quoted_think_end(i)
                 if quoted is None:                   # held like a partial tag until the character after it is here
                     if i:
                         out.append(Event("reasoning", self._track(self.buf[:i])))
