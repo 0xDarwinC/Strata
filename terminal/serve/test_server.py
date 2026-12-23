@@ -4854,6 +4854,24 @@ class UsageAndStatus(unittest.TestCase):
         finally:
             self.svc.cors_origins = []
 
+    def test_cors_for_a_trusted_origin_on_settings(self):
+        # /settings is the Chat settings a trusted page reads and writes (SillyTavern's Quick Prompt extension
+        # POSTs them from its own page): trusted_origins - the pages that count as Strata's own there - get the
+        # CORS headers; a cors_origins page that is not trusted does not, and /unload stays closed to browser pages
+        self.svc.trusted_origins = ["https://chat.example.com"]
+        try:
+            status, h = self.preflight("/settings")
+            self.assertEqual((status, h.get("Access-Control-Allow-Origin")), (204, "https://chat.example.com"))
+            req = urllib.request.Request(self.base + "/settings", headers={"Origin": "https://chat.example.com"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                self.assertEqual(r.status, 200)
+                self.assertEqual(r.headers.get("Access-Control-Allow-Origin"), "https://chat.example.com")
+            self.assertIsNone(self.preflight("/settings", "https://evil.example.com")[1]
+                              .get("Access-Control-Allow-Origin"))
+            self.assertIsNone(self.preflight("/unload")[1].get("Access-Control-Allow-Origin"))
+        finally:
+            self.svc.trusted_origins = []
+
     def test_sse_is_not_buffered_by_proxies(self):
         req = urllib.request.Request(self.base + "/v1/chat/completions", headers={"Content-Type": "application/json"},
                                      data=json.dumps({"model": "m", "stream": True,

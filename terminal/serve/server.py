@@ -9060,14 +9060,18 @@ def make_handler(svc: Service):
                     self.record.update(values)
 
         def _cors(self):
-            """#321: CORS headers for an API path (/v1/*) and an origin the config lists in cors_origins - nothing
-            otherwise, so a browser keeps every other page away from the API, /settings, /unload and the MCP tools."""
-            if not svc.cors_origins or not self.path.split("?")[0].startswith("/v1/"):
+            """#321: CORS headers for an API path (/v1/*) and an origin the config lists in cors_origins; and for
+            /settings - the Chat settings a page reads and writes (SillyTavern's Quick Prompt extension) - and an
+            origin the config lists in trusted_origins, the pages that count as Strata's own there.  Nothing
+            otherwise, so a browser keeps every other page away from the API, /unload and the MCP tools."""
+            base = self.path.split("?")[0]
+            origins = svc.cors_origins if base.startswith("/v1/") else (svc.trusted_origins if base == "/settings" else None)
+            if not origins:
                 return
             origin = (self.headers.get("Origin") or "").rstrip("/")
-            if "*" in svc.cors_origins:
+            if "*" in origins:
                 allow = "*"
-            elif origin and origin in svc.cors_origins:
+            elif origin and origin in origins:
                 allow = origin
                 self.send_header("Vary", "Origin")
             else:
