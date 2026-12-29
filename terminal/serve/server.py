@@ -9518,7 +9518,7 @@ class Service:
                             finish = "length"
                             continue
                         if (not raw and self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
-                                and not self.inkling and not answered and not wrap and not opens
+                                and not self.inkling and not self.muse and not answered and not wrap and not opens
                                 and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False))
                                 and parser.buf != THINK_END         # #537: not after a held </think>, the end
                                 and (stops is None or stops.hit is None) and not cancel.is_set()
