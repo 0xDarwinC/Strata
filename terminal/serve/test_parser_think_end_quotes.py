@@ -237,6 +237,7 @@ class ThinkEndQuotes(unittest.TestCase):
         only special token 248069 (is_special=True) or server-injected _force_think_end closes reasoning."""
         # 1. Unquoted / escape-preceded / space-preceded + split BPE pieces
         p = OutputParser(thinking=True)
+        p.strict_think_end = True
         ev = []
         samples = [
             'self.tok.encode("\\n',
@@ -264,6 +265,7 @@ class ThinkEndQuotes(unittest.TestCase):
         # 2. With tools declared, a drafted <tool_call> followed by non-special </think> stays in reasoning
         tools = [{"name": "shell", "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}}]
         pt = OutputParser(thinking=True, tools=tools)
+        pt.strict_think_end = True
         evt = []
         draft_call = '<tool_call>\n<function=shell>\n<parameter=cmd>echo hi</parameter>\n</function>\n</tool_call>\n'
         evt += pt.feed_token(draft_call, is_special=False)
@@ -280,6 +282,7 @@ class ThinkEndQuotes(unittest.TestCase):
 
         # 3. Server-injected _force_think_end still closes reasoning cleanly
         pf = OutputParser(thinking=True)
+        pf.strict_think_end = True
         evf = pf.feed_token("Thinking...", is_special=False)
         self.assertEqual(pf.state, "reasoning")
         pf._force_think_end = True
